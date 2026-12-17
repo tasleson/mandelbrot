@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mandelbrot Infinite Zoom — Rust/WASM SIMD + WebGPU/WebGL2</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="viewport">
+    <canvas id="gpu-canvas"></canvas>
+    <canvas id="cpu-canvas"></canvas>
+    <div id="crosshair"></div>
+  </div>
+
+  <aside id="hud">
+    <div class="hud-header">
+      <div>
+        <h1>Mandelbrot Infinite</h1>
+        <span class="subtitle">Rust WASM SIMD128 + Multi-Core + GPU</span>
+      </div>
+      <button id="toggle-hud" title="Collapse/Expand">−</button>
+    </div>
+
+    <div id="hud-body">
+      <section class="telemetry">
+        <div class="stat-row">
+          <span class="label">Active Backend</span>
+          <span class="value badge" id="stat-backend">Initializing...</span>
+        </div>
+        <div class="stat-row">
+          <span class="label">Renderer</span>
+          <span class="value mono" id="stat-renderer">—</span>
+        </div>
+        <div class="stat-row">
+          <span class="label">Hardware</span>
+          <span class="value" id="stat-hw">—</span>
+        </div>
+        <div class="stat-row">
+          <span class="label">Zoom Depth</span>
+          <span class="value mono" id="stat-zoom">1.00e0</span>
+        </div>
+        <div class="stat-row">
+          <span class="label">Precision</span>
+          <span class="value mono" id="stat-prec">53-bit f64</span>
+        </div>
+        <div class="stat-row">
+          <span class="label">Render Time</span>
+          <span class="value mono" id="stat-time">—</span>
+        </div>
+        <div class="progress-bar" id="progress-wrap" style="display:none;">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+      </section>
+
+      <section class="controls">
+        <div class="control-group">
+          <label for="backend-select">Compute Backend</label>
+          <select id="backend-select">
+            <option value="auto">Auto (Hybrid GPU + Multi-Core WASM)</option>
+            <option value="gpu">GPU Only (WebGPU / WebGL2)</option>
+            <option value="cpu">CPU Only (All Cores + WASM SIMD128)</option>
+          </select>
+        </div>
+
+        <div class="control-group">
+          <label for="palette-select">Color Palette</label>
+          <select id="palette-select"></select>
+        </div>
+
+        <div class="control-group">
+          <label>
+            Max Iterations: <span id="iter-val" class="mono">500</span>
+            <label class="inline-check"><input type="checkbox" id="auto-iter" checked /> Auto</label>
+          </label>
+          <input type="range" id="iter-slider" min="100" max="20000" step="100" value="500" />
+        </div>
+
+        <div class="control-group">
+          <label>Color Density</label>
+          <input type="range" id="pal-scale" min="0.002" max="0.08" step="0.002" value="0.02" />
+        </div>
+
+        <div class="control-group">
+          <label for="preset-select">Deep Zoom Presets</label>
+          <select id="preset-select">
+            <option value="">— Jump to Location —</option>
+            <option value="0">Overview (10⁰)</option>
+            <option value="1">Seahorse Valley (10⁴)</option>
+            <option value="2">Spiral Galaxy (10¹⁴)</option>
+            <option value="3">Deep Minibrot (10³⁰)</option>
+            <option value="4">Ultra-Deep Dendrite (10⁶⁵)</option>
+            <option value="5">Extreme Perturbation (10¹⁶⁰)</option>
+            <option value="6">Feigenbaum Self-Similarity (Infinite Zoom)</option>
+          </select>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-zoom-in" title="Zoom In 4x">Zoom +</button>
+          <button id="btn-zoom-out" title="Zoom Out 4x">Zoom −</button>
+          <button id="btn-reset">Reset</button>
+          <button id="btn-export">PNG</button>
+          <button id="btn-fullscreen" title="Toggle Fullscreen (F)">Full</button>
+        </div>
+      </section>
+
+      <section class="coords">
+        <div class="coord-label">Center (Re, Im)</div>
+        <textarea id="coord-box" rows="2" readonly></textarea>
+      </section>
+
+      <footer class="hints">
+        Scroll: Zoom at cursor · Drag: Pan · Double-click: Zoom 4× · F: Fullscreen
+      </footer>
+    </div>
+  </aside>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
