@@ -1,5 +1,7 @@
 # Mandelbrot Infinite
 
+TL;DR see it in action [here](https://asleson.org/public/games/mandelbrot/)
+
 A high-performance, infinite-zoom Mandelbrot set viewer powered by **Rust/WebAssembly (SIMD128)**, **multi-core Web Workers**, and **WebGPU / WebGL2**.
 
 ## Prerequisites
