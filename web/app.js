@@ -125,16 +125,7 @@ function startFeigenbaumAutoZoom(cfg) {
       const dM = Math.pow(2, deltaLog2 - dE);
 
       const limbs = getLimbs();
-      const enc = new TextEncoder();
-      const reB = enc.encode(cfg.cInf);
-      const imB = enc.encode('0.0');
-      const rePtr = mainWasm.alloc(reB.length);
-      const imPtr = mainWasm.alloc(imB.length);
-      new Uint8Array(mainWasm.memory.buffer, rePtr, reB.length).set(reB);
-      new Uint8Array(mainWasm.memory.buffer, imPtr, imB.length).set(imB);
-      mainWasm.set_center_decimal(rePtr, reB.length, imPtr, imB.length, limbs);
-      mainWasm.dealloc(rePtr, reB.length);
-      mainWasm.dealloc(imPtr, imB.length);
+      writeCenterDecimal(cfg.cInf, '0.0', limbs);
       mainWasm.pan_center(dM, dE, 0, 0, limbs);
 
       updateCoordDisplay();
@@ -175,28 +166,39 @@ function getStepFloatexp(w = width) {
   return { m, e, f64: m * Math.pow(2, e) };
 }
 
+// Rust owns the string scratch buffer (io_reserve/io_ptr). Views over
+// wasm.memory.buffer are built right after each call, never cached, because any
+// call may grow memory and detach the old buffer.
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
+// Low-level: set the wasm center without touching the display.
+function writeCenterDecimal(reStr, imStr, limbs = getLimbs()) {
+  const reB = TEXT_ENCODER.encode(reStr);
+  const imB = TEXT_ENCODER.encode(imStr);
+  const ptr = mainWasm.io_reserve(reB.length + imB.length);
+  const mem = new Uint8Array(mainWasm.memory.buffer, ptr, reB.length + imB.length);
+  mem.set(reB, 0);
+  mem.set(imB, reB.length);
+  if (mainWasm.set_center_decimal(reB.length, imB.length, limbs) !== 1) {
+    throw new Error(`set_center_decimal rejected input (re ${reB.length} bytes, im ${imB.length} bytes): invalid UTF-8 or length out of range`);
+  }
+}
+
 function setCenterDecimal(reStr, imStr) {
-  const limbs = getLimbs();
-  const enc = new TextEncoder();
-  const reB = enc.encode(reStr);
-  const imB = enc.encode(imStr);
-  const rePtr = mainWasm.alloc(reB.length);
-  const imPtr = mainWasm.alloc(imB.length);
-  new Uint8Array(mainWasm.memory.buffer, rePtr, reB.length).set(reB);
-  new Uint8Array(mainWasm.memory.buffer, imPtr, imB.length).set(imB);
-  mainWasm.set_center_decimal(rePtr, reB.length, imPtr, imB.length, limbs);
-  mainWasm.dealloc(rePtr, reB.length);
-  mainWasm.dealloc(imPtr, imB.length);
+  try {
+    writeCenterDecimal(reStr, imStr);
+  } catch (err) {
+    console.error('Failed to set center:', err);
+    return;
+  }
   updateCoordDisplay();
 }
 
 function getCenterDecimal(isIm, digits) {
-  const maxBytes = digits + 16;
-  const ptr = mainWasm.alloc(maxBytes);
-  const len = mainWasm.get_center_decimal(isIm ? 1 : 0, digits, ptr, maxBytes);
-  const str = new TextDecoder().decode(new Uint8Array(mainWasm.memory.buffer, ptr, len));
-  mainWasm.dealloc(ptr, maxBytes);
-  return str;
+  const len = mainWasm.get_center_decimal(isIm ? 1 : 0, digits);
+  const ptr = mainWasm.io_ptr();
+  return TEXT_DECODER.decode(new Uint8Array(mainWasm.memory.buffer, ptr, len));
 }
 
 function updateCoordDisplay() {

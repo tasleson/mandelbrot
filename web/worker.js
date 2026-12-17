@@ -1,51 +1,31 @@
 let wasm = null;
-let outPtr = 0;
-let outCapBytes = 0;
-let refPtr = 0;
-let refCapBytes = 0;
-
-function ensureOut(bytes) {
-  if (bytes > outCapBytes) {
-    if (outPtr) wasm.dealloc(outPtr, outCapBytes);
-    outCapBytes = Math.max(bytes, 64 * 64 * 4);
-    outPtr = wasm.alloc(outCapBytes);
-  }
-  return outPtr;
-}
-
-function ensureRef(bytes) {
-  if (bytes > refCapBytes) {
-    if (refPtr) wasm.dealloc(refPtr, refCapBytes);
-    refCapBytes = bytes;
-    refPtr = wasm.alloc(refCapBytes);
-  }
-  return refPtr;
-}
+// Rust owns the tile output and reference-orbit buffers. Typed-array views are
+// built from wasm.memory.buffer right after the call that returns the pointer
+// and are never cached: any wasm call may grow memory and detach the buffer.
 
 function renderOneTile(job, tileX, tileY, tileW, tileH) {
-  const bytes = tileW * tileH * 4;
-  const ptr = ensureOut(bytes);
-
+  let ptr;
   if (job.kernel === 'direct') {
-    wasm.render_tile_direct(
-      ptr, tileX, tileY, tileW, tileH,
+    ptr = wasm.render_tile_direct(
+      tileX, tileY, tileW, tileH,
       job.imgW, job.imgH,
       job.centerRe, job.centerIm, job.pixelStep,
       job.maxIter
     );
   } else if (job.kernel === 'perturb_f64') {
-    wasm.render_tile_perturb_f64(
-      ptr, tileX, tileY, tileW, tileH,
+    ptr = wasm.render_tile_perturb_f64(
+      tileX, tileY, tileW, tileH,
       job.imgW, job.imgH,
       job.pixelStep, job.maxIter
     );
   } else {
-    wasm.render_tile_perturb_fe(
-      ptr, tileX, tileY, tileW, tileH,
+    ptr = wasm.render_tile_perturb_fe(
+      tileX, tileY, tileW, tileH,
       job.imgW, job.imgH,
       job.stepM, job.stepE, job.maxIter
     );
   }
+  if (ptr === 0) throw new Error(`tile ${tileW}x${tileH} rejected by wasm`);
 
   return new Float32Array(wasm.memory.buffer, ptr, tileW * tileH);
 }
@@ -63,13 +43,8 @@ self.onmessage = async (e) => {
   if (msg.type === 'set_ref') {
     const { kind, buffer, lenPairs } = msg;
     const src = new Uint8Array(buffer);
-    const ptr = ensureRef(src.byteLength);
+    const ptr = kind === 'f64' ? wasm.ref_reserve_f64(lenPairs) : wasm.ref_reserve_fe(lenPairs);
     new Uint8Array(wasm.memory.buffer, ptr, src.byteLength).set(src);
-    if (kind === 'f64') {
-      wasm.set_ref_f64(ptr, lenPairs);
-    } else {
-      wasm.set_ref_fe(ptr, lenPairs);
-    }
     self.postMessage({ type: 'ref_ack', jobId: msg.jobId });
     return;
   }
@@ -80,27 +55,31 @@ self.onmessage = async (e) => {
     const sharedOut = new Float32Array(outSab);
     const totalTiles = tiles.length / 4;
 
-    while (true) {
-      // Check cancellation
-      if (Atomics.load(ctrl, 2) !== job.jobId) break;
-      const idx = Atomics.add(ctrl, 0, 1);
-      if (idx >= totalTiles) break;
+    // Always report done, even if a tile throws, so the main thread never waits forever.
+    try {
+      while (true) {
+        // Check cancellation
+        if (Atomics.load(ctrl, 2) !== job.jobId) break;
+        const idx = Atomics.add(ctrl, 0, 1);
+        if (idx >= totalTiles) break;
 
-      const base = idx * 4;
-      const tx = tiles[base];
-      const ty = tiles[base + 1];
-      const tw = tiles[base + 2];
-      const th = tiles[base + 3];
+        const base = idx * 4;
+        const tx = tiles[base];
+        const ty = tiles[base + 1];
+        const tw = tiles[base + 2];
+        const th = tiles[base + 3];
 
-      const tileData = renderOneTile(job, tx, ty, tw, th);
-      for (let row = 0; row < th; row++) {
-        const dstOff = (ty + row) * job.imgW + tx;
-        const srcOff = row * tw;
-        sharedOut.set(tileData.subarray(srcOff, srcOff + tw), dstOff);
+        const tileData = renderOneTile(job, tx, ty, tw, th);
+        for (let row = 0; row < th; row++) {
+          const dstOff = (ty + row) * job.imgW + tx;
+          const srcOff = row * tw;
+          sharedOut.set(tileData.subarray(srcOff, srcOff + tw), dstOff);
+        }
+        Atomics.add(ctrl, 1, 1);
       }
-      Atomics.add(ctrl, 1, 1);
+    } finally {
+      self.postMessage({ type: 'sab_done', jobId: job.jobId });
     }
-    self.postMessage({ type: 'sab_done', jobId: job.jobId });
     return;
   }
 

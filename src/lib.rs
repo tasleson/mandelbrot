@@ -13,6 +13,10 @@ struct EngineState {
     ref_f32: Vec<f32>,
     ref_fe: Vec<Floatexp>,
     ref_len: usize,
+    /// String scratch shared with JS (see the ownership note below).
+    io: Vec<u8>,
+    /// Output pixels of the most recent `render_tile_*` call.
+    tile_out: Vec<f32>,
 }
 
 impl EngineState {
@@ -24,6 +28,8 @@ impl EngineState {
             ref_f32: Vec::new(),
             ref_fe: Vec::new(),
             ref_len: 0,
+            io: Vec::new(),
+            tile_out: Vec::new(),
         }
     }
 }
@@ -97,26 +103,23 @@ pub fn compute_reference_orbit_impl(
 // ============================================================================
 // WASM C-ABI Exports
 // ============================================================================
+//
+// Ownership model: every buffer that crosses the JS<->WASM boundary is owned by
+// Rust (inside `EngineState`). JS never allocates in WASM memory and never hands
+// Rust a raw pointer. Instead JS asks Rust to size a buffer (`io_reserve`,
+// `ref_reserve_*`) or to fill one (`get_center_decimal`, `render_tile_*`), gets
+// back a pointer, and copies bytes in or out of linear memory itself. This keeps
+// every export safe Rust: no `from_raw_parts`, no allocator exports, and no way
+// for a bad pointer or length from JS to cause undefined behavior.
+//
+// Pointer lifetime: a returned pointer stays valid only until the next call that
+// resizes the same buffer, and any call can grow linear memory, which detaches
+// `memory.buffer`. JS must therefore create typed-array views from
+// `wasm.memory.buffer` immediately after the call that produced the pointer,
+// every time, and never cache a view across calls.
 
-#[no_mangle]
-pub extern "C" fn alloc(bytes: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(bytes);
-    let ptr = buf.as_mut_ptr();
-    core::mem::forget(buf);
-    ptr
-}
-
-/// Frees a buffer obtained from `alloc`.
-///
-/// # Safety
-/// `ptr` must be null, or a pointer returned by `alloc(bytes)` with the same `bytes`
-/// that has not already been freed. The buffer must not be used afterwards.
-#[no_mangle]
-pub unsafe extern "C" fn dealloc(ptr: *mut u8, bytes: usize) {
-    if !ptr.is_null() && bytes > 0 {
-        drop(Vec::from_raw_parts(ptr, 0, bytes));
-    }
-}
+/// Upper bound for tile pixel count (guards against absurd allocations).
+const MAX_TILE_PIXELS: usize = 1 << 26;
 
 #[no_mangle]
 pub extern "C" fn has_simd128() -> u32 {
@@ -130,30 +133,51 @@ pub extern "C" fn has_simd128() -> u32 {
     }
 }
 
-/// Sets the view center from two decimal strings, using `limbs` limbs of precision.
-///
-/// # Safety
-/// `re_ptr`/`re_len` and `im_ptr`/`im_len` must each denote a valid, readable region
-/// of WASM memory (e.g. allocated via `alloc`). Invalid UTF-8 is treated as "0".
+/// Resizes the string scratch buffer to exactly `bytes` (zero-filled) and returns
+/// a pointer to it. JS writes input strings there before `set_center_decimal`.
+/// The pointer is invalidated by the next `io_reserve` / `get_center_decimal`
+/// call or by memory growth; rebuild views after every call.
 #[no_mangle]
-pub unsafe extern "C" fn set_center_decimal(
-    re_ptr: *const u8,
-    re_len: usize,
-    im_ptr: *const u8,
-    im_len: usize,
-    limbs: usize,
-) {
-    let re_slice = core::slice::from_raw_parts(re_ptr, re_len);
-    let im_slice = core::slice::from_raw_parts(im_ptr, im_len);
-    let re_str = core::str::from_utf8(re_slice).unwrap_or("0");
-    let im_str = core::str::from_utf8(im_slice).unwrap_or("0");
-    let limbs = limbs.max(2);
-
+pub extern "C" fn io_reserve(bytes: usize) -> *mut u8 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
-        st.center_re = BigFixed::from_decimal(re_str, limbs);
-        st.center_im = BigFixed::from_decimal(im_str, limbs);
-    });
+        st.io.clear();
+        st.io.resize(bytes, 0);
+        st.io.as_mut_ptr()
+    })
+}
+
+/// Returns a pointer to the string scratch buffer. Read it only after the call
+/// that filled it (e.g. `get_center_decimal`); see the pointer-lifetime note above.
+#[no_mangle]
+pub extern "C" fn io_ptr() -> *const u8 {
+    STATE.with(|s| s.borrow().io.as_ptr())
+}
+
+/// Sets the view center from two decimal strings using `limbs` limbs of precision.
+/// The real part is `io[..re_len]` and the imaginary part `io[re_len..re_len + im_len]`
+/// (fill via `io_reserve` first). Returns 1 on success; returns 0 and leaves the
+/// center unchanged if the lengths exceed the buffer or either part is not UTF-8.
+#[no_mangle]
+pub extern "C" fn set_center_decimal(re_len: usize, im_len: usize, limbs: usize) -> u32 {
+    let limbs = limbs.max(2);
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let Some(end) = re_len.checked_add(im_len).filter(|&e| e <= st.io.len()) else {
+            return 0;
+        };
+        let (Ok(re_str), Ok(im_str)) = (
+            core::str::from_utf8(&st.io[..re_len]),
+            core::str::from_utf8(&st.io[re_len..end]),
+        ) else {
+            return 0;
+        };
+        let re = BigFixed::from_decimal(re_str, limbs);
+        let im = BigFixed::from_decimal(im_str, limbs);
+        st.center_re = re;
+        st.center_im = im;
+        1
+    })
 }
 
 #[no_mangle]
@@ -180,30 +204,21 @@ pub extern "C" fn pan_center(dx_m: f64, dx_e: i32, dy_m: f64, dy_e: i32, limbs: 
 }
 
 /// Writes the center coordinate (imaginary if `is_im != 0`, else real) as a decimal
-/// string with `digits` digits into `out_ptr` and returns the number of bytes written.
-///
-/// # Safety
-/// `out_ptr` must be valid for writes of `max_len` bytes. At most `max_len` bytes are
-/// written; longer output is truncated.
+/// string with `digits` digits into the string scratch buffer and returns its
+/// length in bytes. Read the bytes via `io_ptr()` after this call returns.
 #[no_mangle]
-pub unsafe extern "C" fn get_center_decimal(
-    is_im: u32,
-    digits: usize,
-    out_ptr: *mut u8,
-    max_len: usize,
-) -> usize {
-    let s_out = STATE.with(|s| {
-        let st = s.borrow();
-        if is_im != 0 {
+pub extern "C" fn get_center_decimal(is_im: u32, digits: usize) -> usize {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let text = if is_im != 0 {
             st.center_im.to_decimal(digits)
         } else {
             st.center_re.to_decimal(digits)
-        }
-    });
-    let bytes = s_out.as_bytes();
-    let copy_len = bytes.len().min(max_len);
-    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, copy_len);
-    copy_len
+        };
+        st.io.clear();
+        st.io.extend_from_slice(text.as_bytes());
+        st.io.len()
+    })
 }
 
 #[no_mangle]
@@ -237,6 +252,9 @@ pub extern "C" fn compute_reference(max_iter: u32) -> u32 {
     })
 }
 
+// Reference-orbit pointers: valid until the next call that resizes the orbit
+// (`compute_reference`, `ref_reserve_*`) or grows memory.
+
 #[no_mangle]
 pub extern "C" fn get_ref_f64_ptr() -> *const f64 {
     STATE.with(|s| s.borrow().ref_f64.as_ptr())
@@ -257,46 +275,61 @@ pub extern "C" fn get_ref_fe_stride() -> usize {
     core::mem::size_of::<Floatexp>()
 }
 
-/// Replaces the f64 reference orbit with `len_pairs` (re, im) pairs read from `ptr`.
-///
-/// # Safety
-/// `ptr` must be properly aligned for `f64` and valid for reads of `len_pairs * 2`
-/// f64 values.
+/// Resizes the f64 reference orbit to `len_pairs` (re, im) pairs (zero-filled),
+/// sets the orbit length, and returns a pointer to `len_pairs * 2` f64 values
+/// for JS to overwrite. Invalidated by the next resize or memory growth.
 #[no_mangle]
-pub unsafe extern "C" fn set_ref_f64(ptr: *const f64, len_pairs: usize) {
-    let slice = core::slice::from_raw_parts(ptr, len_pairs * 2);
+pub extern "C" fn ref_reserve_f64(len_pairs: usize) -> *mut f64 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.ref_f64.clear();
-        st.ref_f64.extend_from_slice(slice);
+        st.ref_f64.resize(len_pairs.saturating_mul(2), 0.0);
         st.ref_len = len_pairs;
-    });
+        st.ref_f64.as_mut_ptr()
+    })
 }
 
-/// Replaces the Floatexp reference orbit with `len_pairs` (re, im) pairs read from `ptr`.
-///
-/// # Safety
-/// `ptr` must be properly aligned for `Floatexp` and valid for reads of
-/// `len_pairs * 2` `Floatexp` values.
+/// Like `ref_reserve_f64`, for the Floatexp orbit (`len_pairs * 2` values of
+/// `get_ref_fe_stride()` bytes each).
 #[no_mangle]
-pub unsafe extern "C" fn set_ref_fe(ptr: *const Floatexp, len_pairs: usize) {
-    let slice = core::slice::from_raw_parts(ptr, len_pairs * 2);
+pub extern "C" fn ref_reserve_fe(len_pairs: usize) -> *mut Floatexp {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.ref_fe.clear();
-        st.ref_fe.extend_from_slice(slice);
+        st.ref_fe
+            .resize(len_pairs.saturating_mul(2), Floatexp::ZERO);
         st.ref_len = len_pairs;
-    });
+        st.ref_fe.as_mut_ptr()
+    })
 }
 
-/// Renders a tile with the direct f64 kernel into `out_ptr`.
-///
-/// # Safety
-/// `out_ptr` must be aligned for `f32` and valid for writes of `tile_w * tile_h`
-/// f32 values, and must not overlap other live references.
+/// Sizes `tile_out` for a `tile_w * tile_h` tile, runs `f` with the output slice
+/// and the engine state, and returns a pointer to the pixels (null if the tile
+/// exceeds `MAX_TILE_PIXELS`). The output vec is moved out of the state while `f`
+/// runs so the reference orbit can be borrowed without cloning it.
+fn with_tile(tile_w: u32, tile_h: u32, f: impl FnOnce(&mut [f32], &EngineState)) -> *const f32 {
+    let Some(n) = (tile_w as usize)
+        .checked_mul(tile_h as usize)
+        .filter(|&n| n <= MAX_TILE_PIXELS)
+    else {
+        return core::ptr::null();
+    };
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let mut out = core::mem::take(&mut st.tile_out);
+        out.clear();
+        out.resize(n, 0.0);
+        f(&mut out, &st);
+        st.tile_out = out;
+        st.tile_out.as_ptr()
+    })
+}
+
+/// Renders a tile with the direct f64 kernel into the Rust-owned tile buffer and
+/// returns a pointer to `tile_w * tile_h` f32 values (null if the tile is too
+/// large). Invalidated by the next `render_tile_*` call or memory growth.
 #[no_mangle]
-pub unsafe extern "C" fn render_tile_direct(
-    out_ptr: *mut f32,
+pub extern "C" fn render_tile_direct(
     tile_x: u32,
     tile_y: u32,
     tile_w: u32,
@@ -307,8 +340,7 @@ pub unsafe extern "C" fn render_tile_direct(
     center_im: f64,
     pixel_step: f64,
     max_iter: u32,
-) {
-    let out = core::slice::from_raw_parts_mut(out_ptr, (tile_w * tile_h) as usize);
+) -> *const f32 {
     let geom = kernels::TileGeom {
         tile_x,
         tile_y,
@@ -317,18 +349,16 @@ pub unsafe extern "C" fn render_tile_direct(
         img_w,
         img_h,
     };
-    kernels::render_direct_f64(out, geom, center_re, center_im, pixel_step, max_iter);
+    with_tile(tile_w, tile_h, |out, _| {
+        kernels::render_direct_f64(out, geom, center_re, center_im, pixel_step, max_iter);
+    })
 }
 
 /// Renders a tile with the f64 perturbation kernel, using the reference orbit
-/// previously set by `compute_reference` or `set_ref_f64`.
-///
-/// # Safety
-/// `out_ptr` must be aligned for `f32` and valid for writes of `tile_w * tile_h`
-/// f32 values, and must not overlap other live references.
+/// from `compute_reference` or `ref_reserve_f64`. Returns the tile buffer as
+/// `render_tile_direct` does.
 #[no_mangle]
-pub unsafe extern "C" fn render_tile_perturb_f64(
-    out_ptr: *mut f32,
+pub extern "C" fn render_tile_perturb_f64(
     tile_x: u32,
     tile_y: u32,
     tile_w: u32,
@@ -337,8 +367,7 @@ pub unsafe extern "C" fn render_tile_perturb_f64(
     img_h: u32,
     pixel_step: f64,
     max_iter: u32,
-) {
-    let out = core::slice::from_raw_parts_mut(out_ptr, (tile_w * tile_h) as usize);
+) -> *const f32 {
     let geom = kernels::TileGeom {
         tile_x,
         tile_y,
@@ -347,21 +376,16 @@ pub unsafe extern "C" fn render_tile_perturb_f64(
         img_w,
         img_h,
     };
-    STATE.with(|s| {
-        let st = s.borrow();
+    with_tile(tile_w, tile_h, |out, st| {
         kernels::render_perturbation_f64(out, geom, pixel_step, max_iter, &st.ref_f64, st.ref_len);
-    });
+    })
 }
 
-/// Renders a tile with the Floatexp perturbation kernel, using the reference orbit
-/// previously set by `compute_reference` or `set_ref_fe`.
-///
-/// # Safety
-/// `out_ptr` must be aligned for `f32` and valid for writes of `tile_w * tile_h`
-/// f32 values, and must not overlap other live references.
+/// Renders a tile with the Floatexp perturbation kernel, using the reference
+/// orbit from `compute_reference` or `ref_reserve_fe`. Returns the tile buffer as
+/// `render_tile_direct` does.
 #[no_mangle]
-pub unsafe extern "C" fn render_tile_perturb_fe(
-    out_ptr: *mut f32,
+pub extern "C" fn render_tile_perturb_fe(
     tile_x: u32,
     tile_y: u32,
     tile_w: u32,
@@ -371,8 +395,7 @@ pub unsafe extern "C" fn render_tile_perturb_fe(
     step_m: f64,
     step_e: i32,
     max_iter: u32,
-) {
-    let out = core::slice::from_raw_parts_mut(out_ptr, (tile_w * tile_h) as usize);
+) -> *const f32 {
     let geom = kernels::TileGeom {
         tile_x,
         tile_y,
@@ -382,10 +405,9 @@ pub unsafe extern "C" fn render_tile_perturb_fe(
         img_h,
     };
     let step = Floatexp::new(step_m, step_e);
-    STATE.with(|s| {
-        let st = s.borrow();
+    with_tile(tile_w, tile_h, |out, st| {
         kernels::render_perturbation_floatexp(out, geom, step, max_iter, &st.ref_fe, st.ref_len);
-    });
+    })
 }
 
 #[cfg(test)]
@@ -550,5 +572,91 @@ mod tests {
         for &v in &out_pfe {
             assert!(!v.is_nan());
         }
+    }
+
+    // --- Export (C ABI) tests. STATE is thread_local, so each test is isolated. ---
+
+    fn set_center(re: &str, im: &str, limbs: usize) -> u32 {
+        let p = io_reserve(re.len() + im.len());
+        let buf = unsafe { core::slice::from_raw_parts_mut(p, re.len() + im.len()) };
+        buf[..re.len()].copy_from_slice(re.as_bytes());
+        buf[re.len()..].copy_from_slice(im.as_bytes());
+        set_center_decimal(re.len(), im.len(), limbs)
+    }
+
+    fn center_str(is_im: u32, digits: usize) -> String {
+        let n = get_center_decimal(is_im, digits);
+        let p = io_ptr();
+        let bytes = unsafe { core::slice::from_raw_parts(p, n) };
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    const DEEP_RE: &str = "-0.743643887037158704752191506114774";
+    const DEEP_IM: &str = "0.131825904205311970493132056385139";
+
+    #[test]
+    fn test_set_get_center_roundtrip() {
+        assert_eq!(set_center(DEEP_RE, DEEP_IM, 6), 1);
+        assert!(center_str(0, 33).starts_with("-0.7436438870371587047521915061147"));
+        assert!(center_str(1, 33).starts_with("0.1318259042053119704931320563851"));
+    }
+
+    #[test]
+    fn test_set_center_rejects_bad_input() {
+        assert_eq!(set_center("-0.25", "0.5", 4), 1);
+        let before = (center_str(0, 20), center_str(1, 20));
+
+        // Lengths beyond the buffer, including overflow of the sum.
+        io_reserve(4);
+        assert_eq!(set_center_decimal(3, 3, 4), 0);
+        assert_eq!(set_center_decimal(usize::MAX, 2, 4), 0);
+
+        // Invalid UTF-8 in either half.
+        let p = io_reserve(2);
+        unsafe { core::slice::from_raw_parts_mut(p, 2) }.copy_from_slice(&[b'1', 0xff]);
+        assert_eq!(set_center_decimal(1, 1, 4), 0);
+        assert_eq!(set_center_decimal(2, 0, 4), 0);
+
+        assert_eq!((center_str(0, 20), center_str(1, 20)), before);
+    }
+
+    #[test]
+    fn test_ref_reserve_sets_len() {
+        let p = ref_reserve_f64(5);
+        assert!(!p.is_null());
+        STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.ref_len, 5);
+            assert_eq!(st.ref_f64.len(), 10);
+        });
+        ref_reserve_fe(7);
+        STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.ref_len, 7);
+            assert_eq!(st.ref_fe.len(), 14);
+        });
+    }
+
+    #[test]
+    fn test_render_tile_exports_size_and_values() {
+        assert_eq!(set_center("-0.5", "0.0", 4), 1);
+        let len = compute_reference(100) as usize;
+        let n = 8 * 6;
+        let expected_len = |p: *const f32| {
+            assert!(!p.is_null());
+            let v = unsafe { core::slice::from_raw_parts(p, n) }.to_vec();
+            STATE.with(|s| assert_eq!(s.borrow().tile_out.len(), n));
+            v
+        };
+        let d = expected_len(render_tile_direct(4, 2, 8, 6, 32, 32, -0.5, 0.0, 0.01, 100));
+        let pf = expected_len(render_tile_perturb_f64(4, 2, 8, 6, 32, 32, 0.01, 100));
+        let fe = expected_len(render_tile_perturb_fe(4, 2, 8, 6, 32, 32, 0.64, -6, 100));
+        assert!(len > 1);
+        for i in 0..n {
+            assert!((d[i] - pf[i]).abs() < 0.05, "direct vs f64 at {i}");
+            assert!((pf[i] - fe[i]).abs() < 1e-4, "f64 vs fe at {i}");
+        }
+        // Oversized tile is refused rather than allocated.
+        assert!(render_tile_direct(0, 0, u32::MAX, u32::MAX, 1, 1, 0.0, 0.0, 1.0, 1).is_null());
     }
 }
