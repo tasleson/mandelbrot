@@ -5,6 +5,11 @@ export const COLOR_MODE_LOG = 1;
 // Log mode: t = fract(log2(smooth + 1) * palScale * this + palOffset).
 // With the default palScale of 0.02 this is one palette cycle per doubling.
 export const LOG_SCALE_PER_PAL_SCALE = 50;
+// Constant bound for the GLSL iteration loops, which exit early at u_maxIter.
+// Must be at least the iteration slider's max (20000 in index.html). Keep it
+// well below 65535: Mesa radeonsi (via ANGLE, Chromium on Wayland) miscompiles
+// loops with bounds that large, so no pixel ever escapes and the view is black.
+const GL_LOOP_BOUND = 20000;
 
 const VERTEX_SHADER_GL = `#version 300 es
 in vec2 a_pos;
@@ -112,7 +117,7 @@ void main() {
 
         vec2 zr = vec2(0.0);
         vec2 zi = vec2(0.0);
-        for (int i = 0; i < 100000; i++) {
+        for (int i = 0; i < ${GL_LOOP_BOUND}; i++) {
             if (i >= u_maxIter) break;
             vec2 zr2 = dfMul(zr, zr);
             vec2 zi2 = dfMul(zi, zi);
@@ -135,7 +140,7 @@ void main() {
         float di = 0.0;
         int m = 0;
 
-        for (int i = 0; i < 100000; i++) {
+        for (int i = 0; i < ${GL_LOOP_BOUND}; i++) {
             if (i >= u_maxIter) break;
             vec2 Z = texelFetch(u_refTex, ivec2(m & 1023, m >> 10), 0).xy;
             float sdr = s * dr;
