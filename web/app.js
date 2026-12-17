@@ -612,7 +612,7 @@ function zoomAt(clientX, clientY, factorLog2) {
   const my = clientY * dpr - height * 0.5;
   const k = 1.0 - Math.pow(2, -factorLog2);
   mainWasm.pan_center(mx * step.m * k, step.e, my * step.m * k, step.e, getLimbs());
-  zoomLog2 = Math.max(-2, zoomLog2 + factorLog2);
+  zoomLog2 = Math.max(MIN_ZOOM_LOG2, zoomLog2 + factorLog2);
   updateAutoIter();
   updateCoordDisplay();
   scheduleRender(16);
@@ -708,6 +708,149 @@ document.getElementById('btn-export').addEventListener('click', () => {
   link.click();
 });
 
+// Share links: view state lives in the URL hash so no server is involved.
+const SHARE_DIGIT_MARGIN = 12;
+const SHARE_ASPECT_DECIMALS = 4;
+const SHARE_COPIED_MS = 1500;
+const MAX_ITER_LIMIT = Number(iterSlider.max);
+const MIN_ZOOM_LOG2 = -2;
+// ~10^3000: far past any preset, but keeps a hostile link from demanding millions of limbs.
+const SHARE_MAX_ZOOM_LOG2 = 10000;
+const SHARE_MAX_DECIMAL_LEN = 4000;
+// The sent aspect is rounded, so ignore differences that small when fitting.
+const SHARE_ASPECT_TOLERANCE = 1e-3;
+const DECIMAL_RE = /^[+-]?\d+(\.\d+)?$/;
+const SHARE_PARAM = {
+  re: 're', im: 'im', zoom: 'z', aspect: 'a', iter: 'it', autoIter: 'ai',
+  palette: 'pal', palScale: 'ps', colorMode: 'cm', palOffset: 'po',
+};
+
+function captureViewState() {
+  const digits = Math.ceil(Math.max(0, getZoom10())) + SHARE_DIGIT_MARGIN;
+  return {
+    re: getCenterDecimal(false, digits),
+    im: getCenterDecimal(true, digits),
+    zoomLog2,
+    aspect: height / width,
+    maxIter,
+    autoIter: autoIterCheck.checked,
+    paletteId,
+    palScale,
+    colorMode,
+    palOffset,
+  };
+}
+
+function buildShareUrl() {
+  const s = captureViewState();
+  const q = new URLSearchParams();
+  q.set(SHARE_PARAM.re, s.re);
+  q.set(SHARE_PARAM.im, s.im);
+  q.set(SHARE_PARAM.zoom, String(s.zoomLog2));
+  q.set(SHARE_PARAM.aspect, s.aspect.toFixed(SHARE_ASPECT_DECIMALS));
+  q.set(SHARE_PARAM.iter, String(s.maxIter));
+  q.set(SHARE_PARAM.autoIter, s.autoIter ? '1' : '0');
+  q.set(SHARE_PARAM.palette, String(s.paletteId));
+  q.set(SHARE_PARAM.palScale, String(s.palScale));
+  if (s.colorMode === COLOR_MODE_LOG) {
+    q.set(SHARE_PARAM.colorMode, 'log');
+    q.set(SHARE_PARAM.palOffset, String(s.palOffset));
+  }
+  return `${location.origin}${location.pathname}${location.search}#${q}`;
+}
+
+// Returns a view state, or null if the hash has no valid share link.
+// Invalid optional params are skipped with a warning.
+function parseShareHash(hash) {
+  const q = new URLSearchParams(hash.replace(/^#/, ''));
+  if (!q.has(SHARE_PARAM.re) && !q.has(SHARE_PARAM.im) && !q.has(SHARE_PARAM.zoom)) return null;
+  const re = q.get(SHARE_PARAM.re);
+  const im = q.get(SHARE_PARAM.im);
+  const zoom = q.has(SHARE_PARAM.zoom) ? Number(q.get(SHARE_PARAM.zoom)) : NaN;
+  const validDecimal = (v) => v !== null && v.length <= SHARE_MAX_DECIMAL_LEN && DECIMAL_RE.test(v);
+  if (!validDecimal(re) || !validDecimal(im) || !(zoom >= MIN_ZOOM_LOG2 && zoom <= SHARE_MAX_ZOOM_LOG2)) {
+    console.warn(`Ignoring share link: need decimal "re" and "im" (at most ${SHARE_MAX_DECIMAL_LEN} chars) `
+      + `and "z" in [${MIN_ZOOM_LOG2}, ${SHARE_MAX_ZOOM_LOG2}].`);
+    return null;
+  }
+  const state = { re, im, zoomLog2: zoom };
+  const optNumber = (key, ok) => {
+    if (!q.has(key)) return undefined;
+    const v = Number(q.get(key));
+    if (q.get(key).trim() !== '' && Number.isFinite(v) && ok(v)) return v;
+    console.warn(`Ignoring invalid share parameter "${key}": ${q.get(key)}`);
+    return undefined;
+  };
+  state.aspect = optNumber(SHARE_PARAM.aspect, (v) => v > 0);
+  const it = optNumber(SHARE_PARAM.iter, (v) => v >= 1);
+  if (it !== undefined) state.maxIter = Math.min(MAX_ITER_LIMIT, Math.round(it));
+  if (q.has(SHARE_PARAM.autoIter)) state.autoIter = q.get(SHARE_PARAM.autoIter) !== '0';
+  const pal = optNumber(SHARE_PARAM.palette, (v) => PALETTES.some((p) => p.id === v));
+  if (pal !== undefined) state.paletteId = pal;
+  state.palScale = optNumber(SHARE_PARAM.palScale, (v) => v > 0);
+  if (q.get(SHARE_PARAM.colorMode) === 'log') {
+    state.colorMode = COLOR_MODE_LOG;
+    state.palOffset = optNumber(SHARE_PARAM.palOffset, () => true);
+  }
+  return state;
+}
+
+function applyViewState(s) {
+  // Show at least what the sender saw if our canvas is relatively wider.
+  const myAspect = height / width;
+  let z = s.zoomLog2;
+  if (s.aspect !== undefined && myAspect < s.aspect * (1 - SHARE_ASPECT_TOLERANCE)) {
+    z -= Math.log2(s.aspect / myAspect);
+  }
+  // Zoom first: setCenterDecimal sizes its limbs from zoomLog2.
+  zoomLog2 = Math.max(MIN_ZOOM_LOG2, z);
+  presetSelect.value = '';
+  setCenterDecimal(s.re, s.im);
+
+  if (s.maxIter !== undefined) {
+    maxIter = s.maxIter;
+    iterSlider.value = Math.min(Number(iterSlider.max), maxIter);
+    iterVal.textContent = maxIter;
+  }
+  if (s.autoIter !== undefined) autoIterCheck.checked = s.autoIter;
+  if (s.paletteId !== undefined) {
+    paletteId = s.paletteId;
+    paletteSelect.value = paletteId;
+    palLUT = buildPaletteLUT(paletteId);
+  }
+  if (s.palScale !== undefined) {
+    palScale = Math.min(Number(palScaleSlider.max), Math.max(Number(palScaleSlider.min), s.palScale));
+    palScaleSlider.value = palScale;
+  }
+  setColorMode(s.colorMode ?? COLOR_MODE_LINEAR);
+  if (s.palOffset !== undefined) palOffset = s.palOffset;
+  scheduleRender(0);
+}
+
+window.addEventListener('hashchange', () => {
+  const state = parseShareHash(location.hash);
+  if (!state) return;
+  stopAutoZoom();
+  applyViewState(state);
+});
+
+const btnShare = document.getElementById('btn-share');
+let shareResetTimer = null;
+btnShare.addEventListener('click', async () => {
+  const url = buildShareUrl();
+  // replaceState never fires hashchange, so our own URL update is not re-applied.
+  history.replaceState(null, '', url);
+  try {
+    await navigator.clipboard.writeText(url);
+    btnShare.textContent = 'Copied!';
+    clearTimeout(shareResetTimer);
+    shareResetTimer = setTimeout(() => { btnShare.textContent = 'Share'; }, SHARE_COPIED_MS);
+  } catch (err) {
+    // Clipboard API missing or denied (e.g. insecure context).
+    window.prompt('Copy this link to share the current view:', url);
+  }
+});
+
 const btnFullscreen = document.getElementById('btn-fullscreen');
 function toggleFullscreen() {
   if (!document.fullscreenElement) {
@@ -772,8 +915,13 @@ async function init() {
   const sabLabel = useSAB ? 'SAB' : 'Msg';
   statHw.textContent = `${gpuLabel} · ${numWorkers} Cores · ${simdSupported ? 'SIMD128' : 'Scalar'} · ${sabLabel}`;
 
-  setCenterDecimal('-0.5', '0.0');
   resizeCanvases();
+  const shared = parseShareHash(location.hash);
+  if (shared) {
+    applyViewState(shared);
+  } else {
+    setCenterDecimal('-0.5', '0.0');
+  }
 }
 
 init().catch((err) => {

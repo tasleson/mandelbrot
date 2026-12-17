@@ -43,6 +43,8 @@ python3 serve.py 3000
 
 Then open <http://127.0.0.1:8080> in your browser. `serve.py` serves static files from [`web/`](web/), maps `/mandelbrot_wasm.wasm` to the release build output, and sets `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` headers so `SharedArrayBuffer` is enabled.
 
+The **Share** button copies a link whose `#` fragment encodes the current view (center, zoom, iterations, palette, color density and mode), so anyone opening it sees the same thing. No server support is needed.
+
 ## Publishing to a Website
 
 This project is a static site (HTML, CSS, ES modules, and a `.wasm` binary) and can be hosted on any static web host.
