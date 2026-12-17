@@ -45,6 +45,8 @@ Then open <http://127.0.0.1:8080> in your browser. `serve.py` serves static file
 
 The **Share** button copies a link whose `#` fragment encodes the current view (center, zoom, iterations, palette, color density and mode), so anyone opening it sees the same thing. No server support is needed.
 
+The HUD shows the crate version, git commit (`-dirty` if uncommitted changes) and build time in small text at the bottom; `SOURCE_DATE_EPOCH` is honored for reproducible timestamps.
+
 ## Publishing to a Website
 
 This project is a static site (HTML, CSS, ES modules, and a `.wasm` binary) and can be hosted on any static web host.

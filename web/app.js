@@ -884,6 +884,27 @@ document.getElementById('toggle-hud').addEventListener('click', (e) => {
 
 window.addEventListener('resize', resizeCanvases);
 
+// BUILD_INFO is "<version> <git> <unix seconds>"; static string in wasm memory.
+function showBuildInfo() {
+  const el = document.getElementById('build-info');
+  if (!el) return;
+  const ptr = mainWasm.build_info_ptr();
+  const len = mainWasm.build_info_len();
+  const raw = TEXT_DECODER.decode(new Uint8Array(mainWasm.memory.buffer, ptr, len));
+  const [version, git, epoch] = raw.split(' ');
+  const secs = Number(epoch);
+  const date = new Date(secs * 1000);
+  if (raw.split(' ').length !== 3 || !Number.isFinite(date.getTime())) {
+    el.textContent = raw;
+    return;
+  }
+  const p2 = (n) => String(n).padStart(2, '0');
+  const stamp = `${date.getFullYear()}-${p2(date.getMonth() + 1)}-${p2(date.getDate())} ` +
+    `${p2(date.getHours())}:${p2(date.getMinutes())}`;
+  el.textContent = `v${version} · ${git} · built ${stamp}`;
+  el.title = date.toISOString();
+}
+
 async function init() {
   const resp = await fetch(new URL('./mandelbrot_wasm.wasm', import.meta.url));
   const bytes = await resp.arrayBuffer();
@@ -891,6 +912,7 @@ async function init() {
   const inst = await WebAssembly.instantiate(wasmModule, {});
   mainWasm = inst.exports;
   simdSupported = mainWasm.has_simd128() === 1;
+  showBuildInfo();
 
   gpuRenderer = new GPURenderer(gpuCanvas);
   gpuBackend = await gpuRenderer.init();

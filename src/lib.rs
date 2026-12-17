@@ -118,6 +118,17 @@ pub fn compute_reference_orbit_impl(
 // `wasm.memory.buffer` immediately after the call that produced the pointer,
 // every time, and never cache a view across calls.
 
+/// Build stamp: `"<crate version> <git describe> <unix seconds>"`, three
+/// space-separated fields (the git field never contains whitespace). Set by
+/// `build.rs`; `SOURCE_DATE_EPOCH` overrides the timestamp.
+pub const BUILD_INFO: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " ",
+    env!("BUILD_GIT"),
+    " ",
+    env!("BUILD_EPOCH")
+);
+
 /// Upper bound for tile pixel count (guards against absurd allocations).
 const MAX_TILE_PIXELS: usize = 1 << 26;
 
@@ -145,6 +156,20 @@ pub extern "C" fn io_reserve(bytes: usize) -> *mut u8 {
         st.io.resize(bytes, 0);
         st.io.as_mut_ptr()
     })
+}
+
+/// Pointer to the UTF-8 bytes of [`BUILD_INFO`]. It points at a `static`, so
+/// unlike the scratch buffers it is never invalidated (create the view from
+/// `memory.buffer` after the call, as always).
+#[no_mangle]
+pub extern "C" fn build_info_ptr() -> *const u8 {
+    BUILD_INFO.as_ptr()
+}
+
+/// Length in bytes of [`BUILD_INFO`].
+#[no_mangle]
+pub extern "C" fn build_info_len() -> usize {
+    BUILD_INFO.len()
 }
 
 /// Returns a pointer to the string scratch buffer. Read it only after the call
@@ -413,6 +438,15 @@ pub extern "C" fn render_tile_perturb_fe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_build_info_format() {
+        let f: Vec<&str> = BUILD_INFO.split(' ').collect();
+        assert_eq!(f.len(), 3, "{BUILD_INFO}");
+        assert_eq!(f[0], env!("CARGO_PKG_VERSION"));
+        assert!(!f[1].is_empty());
+        assert!(f[2].parse::<u64>().is_ok());
+    }
 
     #[test]
     fn test_floatexp_roundtrip_and_ops() {
