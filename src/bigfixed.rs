@@ -39,7 +39,8 @@ impl BigFixed {
         // IEEE-754 mantissa of |m|: 53 bits. Specifically |m| * 2^53 is an integer in [2^52, 2^53).
         let abs_m = val.m.abs();
         let bits = abs_m.to_bits();
-        let mantissa = (bits & ((1u64 << 52) - 1)) | (1u64 << 52); // 53-bit integer = |m| * 2^53
+        // 53-bit integer = |m| * 2^53
+        let mantissa = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
         // Total value = mantissa * 2^(e - 53).
         // Limb `k` has weight 2^(64 * (k - (n - 1))).
         // Bit `b` (total bit position relative to integer unit 2^0) is e - 53 .. e - 1.

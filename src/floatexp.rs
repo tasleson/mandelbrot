@@ -75,23 +75,49 @@ impl Floatexp {
     }
 
     #[inline(always)]
-    pub fn neg(self) -> Self {
+    pub fn abs_sq_cmp_gt(re: Self, im: Self, threshold: f64) -> bool {
+        let r2 = re * re;
+        let i2 = im * im;
+        let sum = r2 + i2;
+        sum.to_f64() > threshold
+    }
+
+    #[inline(always)]
+    pub fn mul_2(a: Self) -> Self {
+        if a.m == 0.0 {
+            Self::ZERO
+        } else {
+            Self { m: a.m, e: a.e + 1 }
+        }
+    }
+
+    #[inline(always)]
+    pub fn lt_abs_sq(ar: Self, ai: Self, br: Self, bi: Self) -> bool {
+        let a2 = ar * ar + ai * ai;
+        let b2 = br * br + bi * bi;
+        let diff = a2 - b2;
+        diff.m < 0.0
+    }
+}
+
+impl core::ops::Neg for Floatexp {
+    type Output = Self;
+
+    #[inline(always)]
+    fn neg(self) -> Self {
         Self {
             m: -self.m,
             e: self.e,
         }
     }
+}
+
+impl core::ops::Add for Floatexp {
+    type Output = Self;
 
     #[inline(always)]
-    pub fn abs_sq_cmp_gt(re: Self, im: Self, threshold: f64) -> bool {
-        let r2 = Self::mul(re, re);
-        let i2 = Self::mul(im, im);
-        let sum = Self::add(r2, i2);
-        sum.to_f64() > threshold
-    }
-
-    #[inline(always)]
-    pub fn add(mut a: Self, mut b: Self) -> Self {
+    fn add(self, rhs: Self) -> Self {
+        let (mut a, mut b) = (self, rhs);
         if a.m == 0.0 {
             return b;
         }
@@ -109,34 +135,25 @@ impl Floatexp {
         let scale = f64::from_bits(((1023 - diff) as u64) << 52);
         Self::new(a.m + b.m * scale, a.e)
     }
+}
+
+impl core::ops::Sub for Floatexp {
+    type Output = Self;
 
     #[inline(always)]
-    pub fn sub(a: Self, b: Self) -> Self {
-        Self::add(a, b.neg())
+    fn sub(self, rhs: Self) -> Self {
+        self + (-rhs)
     }
+}
+
+impl core::ops::Mul for Floatexp {
+    type Output = Self;
 
     #[inline(always)]
-    pub fn mul(a: Self, b: Self) -> Self {
-        if a.m == 0.0 || b.m == 0.0 {
+    fn mul(self, rhs: Self) -> Self {
+        if self.m == 0.0 || rhs.m == 0.0 {
             return Self::ZERO;
         }
-        Self::new(a.m * b.m, a.e + b.e)
-    }
-
-    #[inline(always)]
-    pub fn mul_2(a: Self) -> Self {
-        if a.m == 0.0 {
-            Self::ZERO
-        } else {
-            Self { m: a.m, e: a.e + 1 }
-        }
-    }
-
-    #[inline(always)]
-    pub fn lt_abs_sq(ar: Self, ai: Self, br: Self, bi: Self) -> bool {
-        let a2 = Self::add(Self::mul(ar, ar), Self::mul(ai, ai));
-        let b2 = Self::add(Self::mul(br, br), Self::mul(bi, bi));
-        let diff = Self::sub(a2, b2);
-        diff.m < 0.0
+        Self::new(self.m * rhs.m, self.e + rhs.e)
     }
 }

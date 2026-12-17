@@ -106,6 +106,11 @@ pub extern "C" fn alloc(bytes: usize) -> *mut u8 {
     ptr
 }
 
+/// Frees a buffer obtained from `alloc`.
+///
+/// # Safety
+/// `ptr` must be null, or a pointer returned by `alloc(bytes)` with the same `bytes`
+/// that has not already been freed. The buffer must not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn dealloc(ptr: *mut u8, bytes: usize) {
     if !ptr.is_null() && bytes > 0 {
@@ -125,6 +130,11 @@ pub extern "C" fn has_simd128() -> u32 {
     }
 }
 
+/// Sets the view center from two decimal strings, using `limbs` limbs of precision.
+///
+/// # Safety
+/// `re_ptr`/`re_len` and `im_ptr`/`im_len` must each denote a valid, readable region
+/// of WASM memory (e.g. allocated via `alloc`). Invalid UTF-8 is treated as "0".
 #[no_mangle]
 pub unsafe extern "C" fn set_center_decimal(
     re_ptr: *const u8,
@@ -169,6 +179,12 @@ pub extern "C" fn pan_center(dx_m: f64, dx_e: i32, dy_m: f64, dy_e: i32, limbs: 
     });
 }
 
+/// Writes the center coordinate (imaginary if `is_im != 0`, else real) as a decimal
+/// string with `digits` digits into `out_ptr` and returns the number of bytes written.
+///
+/// # Safety
+/// `out_ptr` must be valid for writes of `max_len` bytes. At most `max_len` bytes are
+/// written; longer output is truncated.
 #[no_mangle]
 pub unsafe extern "C" fn get_center_decimal(
     is_im: u32,
@@ -241,6 +257,11 @@ pub extern "C" fn get_ref_fe_stride() -> usize {
     core::mem::size_of::<Floatexp>()
 }
 
+/// Replaces the f64 reference orbit with `len_pairs` (re, im) pairs read from `ptr`.
+///
+/// # Safety
+/// `ptr` must be properly aligned for `f64` and valid for reads of `len_pairs * 2`
+/// f64 values.
 #[no_mangle]
 pub unsafe extern "C" fn set_ref_f64(ptr: *const f64, len_pairs: usize) {
     let slice = core::slice::from_raw_parts(ptr, len_pairs * 2);
@@ -252,6 +273,11 @@ pub unsafe extern "C" fn set_ref_f64(ptr: *const f64, len_pairs: usize) {
     });
 }
 
+/// Replaces the Floatexp reference orbit with `len_pairs` (re, im) pairs read from `ptr`.
+///
+/// # Safety
+/// `ptr` must be properly aligned for `Floatexp` and valid for reads of
+/// `len_pairs * 2` `Floatexp` values.
 #[no_mangle]
 pub unsafe extern "C" fn set_ref_fe(ptr: *const Floatexp, len_pairs: usize) {
     let slice = core::slice::from_raw_parts(ptr, len_pairs * 2);
@@ -263,6 +289,11 @@ pub unsafe extern "C" fn set_ref_fe(ptr: *const Floatexp, len_pairs: usize) {
     });
 }
 
+/// Renders a tile with the direct f64 kernel into `out_ptr`.
+///
+/// # Safety
+/// `out_ptr` must be aligned for `f32` and valid for writes of `tile_w * tile_h`
+/// f32 values, and must not overlap other live references.
 #[no_mangle]
 pub unsafe extern "C" fn render_tile_direct(
     out_ptr: *mut f32,
@@ -278,12 +309,23 @@ pub unsafe extern "C" fn render_tile_direct(
     max_iter: u32,
 ) {
     let out = core::slice::from_raw_parts_mut(out_ptr, (tile_w * tile_h) as usize);
-    kernels::render_direct_f64(
-        out, tile_x, tile_y, tile_w, tile_h, img_w, img_h, center_re, center_im, pixel_step,
-        max_iter,
-    );
+    let geom = kernels::TileGeom {
+        tile_x,
+        tile_y,
+        tile_w,
+        tile_h,
+        img_w,
+        img_h,
+    };
+    kernels::render_direct_f64(out, geom, center_re, center_im, pixel_step, max_iter);
 }
 
+/// Renders a tile with the f64 perturbation kernel, using the reference orbit
+/// previously set by `compute_reference` or `set_ref_f64`.
+///
+/// # Safety
+/// `out_ptr` must be aligned for `f32` and valid for writes of `tile_w * tile_h`
+/// f32 values, and must not overlap other live references.
 #[no_mangle]
 pub unsafe extern "C" fn render_tile_perturb_f64(
     out_ptr: *mut f32,
@@ -297,24 +339,26 @@ pub unsafe extern "C" fn render_tile_perturb_f64(
     max_iter: u32,
 ) {
     let out = core::slice::from_raw_parts_mut(out_ptr, (tile_w * tile_h) as usize);
+    let geom = kernels::TileGeom {
+        tile_x,
+        tile_y,
+        tile_w,
+        tile_h,
+        img_w,
+        img_h,
+    };
     STATE.with(|s| {
         let st = s.borrow();
-        kernels::render_perturbation_f64(
-            out,
-            tile_x,
-            tile_y,
-            tile_w,
-            tile_h,
-            img_w,
-            img_h,
-            pixel_step,
-            max_iter,
-            &st.ref_f64,
-            st.ref_len,
-        );
+        kernels::render_perturbation_f64(out, geom, pixel_step, max_iter, &st.ref_f64, st.ref_len);
     });
 }
 
+/// Renders a tile with the Floatexp perturbation kernel, using the reference orbit
+/// previously set by `compute_reference` or `set_ref_fe`.
+///
+/// # Safety
+/// `out_ptr` must be aligned for `f32` and valid for writes of `tile_w * tile_h`
+/// f32 values, and must not overlap other live references.
 #[no_mangle]
 pub unsafe extern "C" fn render_tile_perturb_fe(
     out_ptr: *mut f32,
@@ -329,22 +373,18 @@ pub unsafe extern "C" fn render_tile_perturb_fe(
     max_iter: u32,
 ) {
     let out = core::slice::from_raw_parts_mut(out_ptr, (tile_w * tile_h) as usize);
+    let geom = kernels::TileGeom {
+        tile_x,
+        tile_y,
+        tile_w,
+        tile_h,
+        img_w,
+        img_h,
+    };
     let step = Floatexp::new(step_m, step_e);
     STATE.with(|s| {
         let st = s.borrow();
-        kernels::render_perturbation_floatexp(
-            out,
-            tile_x,
-            tile_y,
-            tile_w,
-            tile_h,
-            img_w,
-            img_h,
-            step,
-            max_iter,
-            &st.ref_fe,
-            st.ref_len,
-        );
+        kernels::render_perturbation_floatexp(out, geom, step, max_iter, &st.ref_fe, st.ref_len);
     });
 }
 
@@ -356,12 +396,12 @@ mod tests {
     fn test_floatexp_roundtrip_and_ops() {
         let a = Floatexp::from_f64(3.5);
         let b = Floatexp::from_f64(-1.25);
-        assert!((Floatexp::add(a, b).to_f64() - 2.25).abs() < 1e-12);
-        assert!((Floatexp::mul(a, b).to_f64() - (-4.375)).abs() < 1e-12);
+        assert!(((a + b).to_f64() - 2.25).abs() < 1e-12);
+        assert!(((a * b).to_f64() - (-4.375)).abs() < 1e-12);
 
         // Ultra-small exponent (10^-500 approx 2^-1661)
         let tiny = Floatexp::new(0.75, -1661);
-        let tiny2 = Floatexp::mul(tiny, tiny);
+        let tiny2 = tiny * tiny;
         assert_eq!(tiny2.e, -3322);
         assert!((tiny2.m - 0.5625).abs() < 1e-12);
     }
@@ -406,12 +446,14 @@ mod tests {
 
         kernels::render_direct_f64(
             &mut out_direct,
-            0,
-            0,
-            w as u32,
-            h as u32,
-            w as u32,
-            h as u32,
+            kernels::TileGeom {
+                tile_x: 0,
+                tile_y: 0,
+                tile_w: w as u32,
+                tile_h: h as u32,
+                img_w: w as u32,
+                img_h: h as u32,
+            },
             cre.to_f64(),
             cim.to_f64(),
             step,
@@ -419,12 +461,14 @@ mod tests {
         );
         kernels::render_perturbation_f64(
             &mut out_pf64,
-            0,
-            0,
-            w as u32,
-            h as u32,
-            w as u32,
-            h as u32,
+            kernels::TileGeom {
+                tile_x: 0,
+                tile_y: 0,
+                tile_w: w as u32,
+                tile_h: h as u32,
+                img_w: w as u32,
+                img_h: h as u32,
+            },
             step,
             max_iter,
             &ref_f64,
@@ -432,12 +476,14 @@ mod tests {
         );
         kernels::render_perturbation_floatexp(
             &mut out_pfe,
-            0,
-            0,
-            w as u32,
-            h as u32,
-            w as u32,
-            h as u32,
+            kernels::TileGeom {
+                tile_x: 0,
+                tile_y: 0,
+                tile_w: w as u32,
+                tile_h: h as u32,
+                img_w: w as u32,
+                img_h: h as u32,
+            },
             Floatexp::from_f64(step),
             max_iter,
             &ref_fe,
@@ -487,12 +533,14 @@ mod tests {
         let mut out_pfe = vec![0.0f32; 16];
         kernels::render_perturbation_floatexp(
             &mut out_pfe,
-            0,
-            0,
-            4,
-            4,
-            4,
-            4,
+            kernels::TileGeom {
+                tile_x: 0,
+                tile_y: 0,
+                tile_w: 4,
+                tile_h: 4,
+                img_w: 4,
+                img_h: 4,
+            },
             step,
             max_iter,
             &ref_fe,

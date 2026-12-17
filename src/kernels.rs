@@ -1,5 +1,22 @@
 use crate::floatexp::Floatexp;
 
+/// Geometry of a tile within the full image, in pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct TileGeom {
+    /// Left edge of the tile in the image.
+    pub tile_x: u32,
+    /// Top edge of the tile in the image.
+    pub tile_y: u32,
+    /// Tile width.
+    pub tile_w: u32,
+    /// Tile height.
+    pub tile_h: u32,
+    /// Full image width.
+    pub img_w: u32,
+    /// Full image height.
+    pub img_h: u32,
+}
+
 #[inline(always)]
 fn smooth_iter(iter: u32, r2: f64) -> f32 {
     if r2 <= 1.0 {
@@ -29,17 +46,20 @@ fn in_cardioid_or_bulb(x: f64, y: f64) -> bool {
 /// in an image of `(img_w x img_h)`.
 pub fn render_direct_f64(
     out: &mut [f32],
-    tile_x: u32,
-    tile_y: u32,
-    tile_w: u32,
-    tile_h: u32,
-    img_w: u32,
-    img_h: u32,
+    geom: TileGeom,
     center_re: f64,
     center_im: f64,
     pixel_step: f64,
     max_iter: u32,
 ) {
+    let TileGeom {
+        tile_x,
+        tile_y,
+        tile_w,
+        tile_h,
+        img_w,
+        img_h,
+    } = geom;
     let half_w = (img_w as f64) * 0.5;
     let half_h = (img_h as f64) * 0.5;
     let bailout = 256.0_f64;
@@ -126,8 +146,7 @@ pub fn render_direct_f64(
             if dx < tile_w {
                 let px = (tile_x + dx) as f64;
                 let cr = center_re + (px - half_w) * pixel_step;
-                out[row_offset + dx as usize] =
-                    direct_pixel_scalar(cr, ci_val, max_iter, bailout);
+                out[row_offset + dx as usize] = direct_pixel_scalar(cr, ci_val, max_iter, bailout);
             }
         }
         return;
@@ -172,17 +191,20 @@ fn direct_pixel_scalar(cr: f64, ci: f64, max_iter: u32, bailout: f64) -> f32 {
 /// `ref_orbit` is `[Z0.re, Z0.im, Z1.re, Z1.im, ...]` of length `ref_len * 2`.
 pub fn render_perturbation_f64(
     out: &mut [f32],
-    tile_x: u32,
-    tile_y: u32,
-    tile_w: u32,
-    tile_h: u32,
-    img_w: u32,
-    img_h: u32,
+    geom: TileGeom,
     pixel_step: f64,
     max_iter: u32,
     ref_orbit: &[f64],
     ref_len: usize,
 ) {
+    let TileGeom {
+        tile_x,
+        tile_y,
+        tile_w,
+        tile_h,
+        img_w,
+        img_h,
+    } = geom;
     let half_w = (img_w as f64) * 0.5;
     let half_h = (img_h as f64) * 0.5;
     let bailout = 256.0_f64;
@@ -275,7 +297,8 @@ pub fn render_perturbation_f64(
                         // Re-fetch Z_m for the rebased lane(s)
                         let zr_v2 = f64x2(ref_orbit[m0 * 2], ref_orbit[m1 * 2]);
                         let zi_v2 = f64x2(ref_orbit[m0 * 2 + 1], ref_orbit[m1 * 2 + 1]);
-                        let (ndr, ndi) = perturb_step_simd(zr_v2, zi_v2, dr, di, dcr_v, dci_v, two_v);
+                        let (ndr, ndi) =
+                            perturb_step_simd(zr_v2, zi_v2, dr, di, dcr_v, dci_v, two_v);
                         dr = ndr;
                         di = ndi;
                     } else {
@@ -401,17 +424,20 @@ fn perturb_pixel_scalar(
 /// `ref_orbit_fe` stores `[Z0.re, Z0.im, Z1.re, Z1.im, ...]` as `Floatexp`.
 pub fn render_perturbation_floatexp(
     out: &mut [f32],
-    tile_x: u32,
-    tile_y: u32,
-    tile_w: u32,
-    tile_h: u32,
-    img_w: u32,
-    img_h: u32,
+    geom: TileGeom,
     pixel_step: Floatexp,
     max_iter: u32,
     ref_orbit_fe: &[Floatexp],
     ref_len: usize,
 ) {
+    let TileGeom {
+        tile_x,
+        tile_y,
+        tile_w,
+        tile_h,
+        img_w,
+        img_h,
+    } = geom;
     let half_w = (img_w as f64) * 0.5;
     let half_h = (img_h as f64) * 0.5;
     let bailout = 256.0_f64;
@@ -423,12 +449,12 @@ pub fn render_perturbation_floatexp(
 
     for dy in 0..tile_h {
         let py = (tile_y + dy) as f64;
-        let dci = Floatexp::mul(Floatexp::from_f64(py - half_h), pixel_step);
+        let dci = Floatexp::from_f64(py - half_h) * pixel_step;
         let row_offset = (dy * tile_w) as usize;
 
         for dx in 0..tile_w {
             let px = (tile_x + dx) as f64;
-            let dcr = Floatexp::mul(Floatexp::from_f64(px - half_w), pixel_step);
+            let dcr = Floatexp::from_f64(px - half_w) * pixel_step;
 
             let mut dr = Floatexp::ZERO;
             let mut di = Floatexp::ZERO;
@@ -441,12 +467,9 @@ pub fn render_perturbation_floatexp(
                 let zr = ref_orbit_fe[m * 2];
                 let zi = ref_orbit_fe[m * 2 + 1];
 
-                let full_r = Floatexp::add(zr, dr);
-                let full_i = Floatexp::add(zi, di);
-                let z2_fe = Floatexp::add(
-                    Floatexp::mul(full_r, full_r),
-                    Floatexp::mul(full_i, full_i),
-                );
+                let full_r = zr + dr;
+                let full_i = zi + di;
+                let z2_fe = full_r * full_r + full_i * full_i;
                 let z2_f64 = z2_fe.to_f64();
                 if z2_f64 > bailout {
                     escaped = true;
@@ -455,8 +478,8 @@ pub fn render_perturbation_floatexp(
                     break;
                 }
 
-                let d2_fe = Floatexp::add(Floatexp::mul(dr, dr), Floatexp::mul(di, di));
-                let rebase = (i > 0 && Floatexp::sub(z2_fe, d2_fe).m < 0.0) || m + 1 >= ref_len;
+                let d2_fe = dr * dr + di * di;
+                let rebase = (i > 0 && (z2_fe - d2_fe).m < 0.0) || m + 1 >= ref_len;
                 let (use_zr, use_zi) = if rebase {
                     dr = full_r;
                     di = full_i;
@@ -467,20 +490,17 @@ pub fn render_perturbation_floatexp(
                 };
 
                 // new_dr = (2*zr + dr)*dr - (2*zi + di)*di + dcr
-                let two_zr_p_dr = Floatexp::add(Floatexp::mul_2(use_zr), dr);
-                let two_zi_p_di = Floatexp::add(Floatexp::mul_2(use_zi), di);
-                let term_r = Floatexp::sub(
-                    Floatexp::mul(two_zr_p_dr, dr),
-                    Floatexp::mul(two_zi_p_di, di),
-                );
-                let new_dr = Floatexp::add(term_r, dcr);
+                let two_zr_p_dr = Floatexp::mul_2(use_zr) + dr;
+                let two_zi_p_di = Floatexp::mul_2(use_zi) + di;
+                let term_r = two_zr_p_dr * dr - two_zi_p_di * di;
+                let new_dr = term_r + dcr;
 
                 // new_di = 2*(zr*di + zi*dr + dr*di) + dci
-                let t1 = Floatexp::mul(use_zr, di);
-                let t2 = Floatexp::mul(use_zi, dr);
-                let t3 = Floatexp::mul(dr, di);
-                let sum_t = Floatexp::add(Floatexp::add(t1, t2), t3);
-                let new_di = Floatexp::add(Floatexp::mul_2(sum_t), dci);
+                let t1 = use_zr * di;
+                let t2 = use_zi * dr;
+                let t3 = dr * di;
+                let sum_t = t1 + t2 + t3;
+                let new_di = Floatexp::mul_2(sum_t) + dci;
 
                 dr = new_dr;
                 di = new_di;
