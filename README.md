@@ -1,4 +1,5 @@
-# Mandelbrot Infinite
+<img width="1612" height="873" alt="Screenshot From 2026-12-17 00-10-42" src="https://github.com/user-attachments/assets/c3e8117a-5425-46df-9a68-d66133978282" />
+
 
 TL;DR see it in action [here](https://asleson.org/public/games/mandelbrot/)
 
